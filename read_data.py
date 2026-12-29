@@ -1,174 +1,169 @@
-import glob, re
-import numpy as np
-from collections import defaultdict
-import os
-import matplotlib.pyplot as plt
 from pathlib import Path
 
-def endf_float(s):#
-    """
-    Convert a string in ENDF-6 format to a float. 
-    Handles empty strings and scientific notation without an 'e'.
-    """
-    s = s.strip()
-    if not s: return 0.0
-    i = max(s.rfind("+"), s.rfind("-"))
-    if i > 0 and s[i-1] not in "eE":
-        s = s[:i] + "e" + s[i:]
-    return float(s)
+import numpy as np
 
-def fields(line):
-    return [line[k*11:(k+1)*11] for k in range(6)]
 
-def read_nfpy(path, mt=454):
-    """
-    Reads a .dat file and extrats fission yield data.
-    ZA reads target nuclide from Z*1000 + A encoding
-    Blocks is a list (E, arr) where E is the incident energy and arr has four values per row: 
-        -ZAFP - product nuclide identifier
-        -FPS - product data field (not used later)
-        -Y - yield
-        -dY - yield uncertainty
-    """
-    with open(path) as fh:
-        lines = [l.rstrip("\n").ljust(80) for l in fh]
-    sec = [l for l in lines if l[70:72].strip() == "8" and l[72:75].strip() == str(mt)]
-    ZA = int(round(endf_float(fields(sec[0])[0])))
-    blocks, i = [], 1
-    while i < len(sec):                      # one LIST record per energy
-        f = fields(sec[i])
-        E, NW, NFP = endf_float(f[0]), int(f[4]), int(f[5])
-        n = -(-NW // 6)
-        vals = [endf_float(x) for l in sec[i+1:i+1+n] for x in fields(l)][:NW]
-        blocks.append((E, np.array(vals).reshape(NFP, 4)))
-        i += 1 + n
-    return ZA, blocks
+def endf_float(text):
+    """Convert an ENDF number such as '2.530000-2' to a float."""
+    text = text.strip()
+    if not text:
+        return 0.0
+    return float(text[0] + text[1:].replace("+", "e+").replace("-", "e-"))
 
-def mass_yield(arr):
-    """
-    For a given array of fission product data, computes the mass yield distribution.
-    decodes each row in array to give Z, A. Light nuclei filtered out (Z < 20).
-    yA stores total yield for each A
-    vA stores sum of squared uncertainties for each A
-    Returns:
-    - A: sorted array of mass numbers
-    - Y: corresponding yields for each mass number
-    - sY: corresponding propagated uncertainties for each mass number
-    """
-    yA, vA = defaultdict(float), defaultdict(float)
-    for zafp, fps, y, dy in arr:
-        z, a = divmod(int(round(zafp)), 1000)
-        if z < 20: continue
-        yA[a] += y; vA[a] += dy**2
-    A = np.array(sorted(yA))
-    return A, np.array([yA[a] for a in A]), np.sqrt([vA[a] for a in A])
 
-# ---- S_n from AME2020 ----
-def load_mass_excess(path="mass_1.mas20.txt", skip=36):
+def split_fields(line):
+    """Split the first 66 characters into six fields of 11 characters."""
+    return [line[i:i + 11] for i in range(0, 66, 11)]
+
+
+def get_section(path, mf, mt):
+    """Return only the lines of one ENDF section, e.g. MF=8, MT=454."""
+    lines = []
+    with open(path) as file:
+        for line in file:
+            if line[70:72].strip() == str(mf) and line[72:75].strip() == str(mt):
+                lines.append(line)
+    return lines
+
+
+def read_yields(path, mt=454):
     """
-    Returns (Z, A): mass excess in keV.#
-    Used for calculating neutron separation energies S_n.
+    Read every yield table in one file.
+
+    Returns Z and A of the target, and a list of (energy_eV, table).
+    Each table row is: product ZA, isomer flag, yield, uncertainty.
     """
-    me = {}
-    with open(path) as fh:
-        for line in fh.read().splitlines()[skip:]:
+    lines = get_section(path, mf=8, mt=mt)
+
+    za = round(endf_float(split_fields(lines[0])[0]))
+    Z, A = divmod(za, 1000)
+
+    tables = []
+    row = 1
+    while row < len(lines):
+        header = split_fields(lines[row])
+        energy_eV = endf_float(header[0])
+        n_values = int(header[4])
+        n_products = int(header[5])
+        n_lines = (n_values + 5) // 6
+
+        values = []
+        for line in lines[row + 1 : row + 1 + n_lines]:
+            values.extend(endf_float(field) for field in split_fields(line))
+
+        table = np.array(values[:n_values]).reshape(n_products, 4)
+        tables.append((energy_eV, table))
+        row += 1 + n_lines
+
+    return Z, A, tables
+
+
+def mass_yield(table):
+    """
+    Add up all products with the same mass number.
+
+    Returns three arrays of equal length: masses, yields, uncertainties.
+    """
+    za = np.rint(table[:, 0]).astype(int)
+    Z, A = np.divmod(za, 1000)
+
+    keep = Z >= 20
+    A = A[keep]
+    product_yields = table[keep, 2]
+    product_errors = table[keep, 3]
+
+    masses = np.unique(A)
+    yields = np.array([product_yields[A == mass].sum() for mass in masses])
+    errors = np.array([np.sqrt((product_errors[A == mass] ** 2).sum()) for mass in masses])
+    return masses, yields, errors
+
+
+def load_mass_excess(path):
+    """Read the AME2020 mass table. Returns {(Z, A): mass excess in keV}."""
+    mass_excess = {}
+    with open(path) as file:
+        for line in file:
             try:
-                Z = int(line[9:14]); A = int(line[14:19])
-                me[(Z, A)] = float(line[28:42].replace("#", "."))
+                Z = int(line[9:14])
+                A = int(line[14:19])
+                value = float(line[28:42].replace("#", "."))
             except ValueError:
                 continue
-    return me
+            mass_excess[(Z, A)] = value
+    return mass_excess
 
-ME = load_mass_excess(Path(__file__).resolve().parent / "mass_1.mas20.txt")
-DELTA_N = 8071.317 # neutron mass excess in keV
+NEUTRON_MASS_EXCESS = 8071.318  # keV
 
-def Sn_MeV(Z, A):
-    """
-    Returns neutron separation energy S_n in MeV for a given nuclide (Z, A).
-    Used to estimate the excitation energy of the compound nucleus in neutron-induced fission.
-    """
-    return (ME[(Z, A-1)] + DELTA_N - ME[(Z, A)]) / 1000.0
+def separation_energy(Z, A, mass_excess):
+    """Energy in MeV released when target (Z, A) absorbs a neutron."""
+    target = mass_excess[(Z, A)]
+    compound = mass_excess[(Z, A + 1)]
+    return (target + NEUTRON_MASS_EXCESS - compound) / 1000
 
-base_dir = Path(__file__).resolve().parent
-folder = base_dir / "neutron induced"
-files = sorted(glob.glob(os.path.join(folder, "*.dat")))
 
-rows = []   # Each row: Zc - compound charge number, Ac-Zc -compound neutron number, Ac -compound mass number, 
-            #           Es- excitation energy in MeV, A_f - fragment mass number, Y - yield, sigY - uncertainty, 
-            #           cid - file identifier
-curve_records = []
-for cid, path in enumerate(files):
-    if re.search(r"\d+m_", path): continue           # skip isomeric targets
-    ZA, blocks = read_nfpy(path)
-    Zt, At = divmod(ZA, 1000)
-    Zc, Ac = Zt, At + 1
-    for E_eV, arr in blocks:
-        E_incident = E_eV / 1e6
-        Es = E_incident + Sn_MeV(Zc, Ac)
-        A, Y, sY = mass_yield(arr)
-        print(path, E_eV, round(Y.sum(), 4))        # should be ~2
-        curve_records.append({
-            "target_Z": Zc,
-            "target_A": At,
-            "incident_energy_eV": E_eV,
-            "incident_energy_MeV": E_incident,
-            "excitation_energy_MeV": Es,
-            "fragment_A": A,
-            "yields": Y,
-            "yield_uncertainties": sY,
-            "curve_id": len(curve_records),
-            "file_id": cid,
-            "source_file": Path(path).name,
-        })
-        for a, y, s in zip(A, Y, sY):
-            rows.append([Zc, Ac-Zc, Ac, Es, a, y, s, cid])
+def excitation_energy(Z, A, energy_eV, mass_excess):
+    """Excitation energy of the compound nucleus in MeV."""
+    return energy_eV / 1e6 + separation_energy(Z, A, mass_excess)
 
-data = np.array(rows)
-np.save(base_dir / "endf_table.npy", data)
-print(data.shape, "rows;", len(set(data[:, 7])), "files")
 
-offsets = np.zeros(len(curve_records) + 1, dtype=np.int64)
-for index, record in enumerate(curve_records):
-    offsets[index + 1] = offsets[index] + len(record["fragment_A"])
+def is_isomer(path):
+    """True if the target nucleus is in an excited (isomeric) state."""
+    lines = get_section(path, mf=1, mt=451)
+    return int(split_fields(lines[1])[3]) > 0
 
-np.savez_compressed(
-    base_dir / "yield_curves.npz",
-    target_Z=np.array([record["target_Z"] for record in curve_records], dtype=np.int64),
-    target_A=np.array([record["target_A"] for record in curve_records], dtype=np.int64),
-    incident_energy_eV=np.array(
-        [record["incident_energy_eV"] for record in curve_records]
-    ),
-    incident_energy_MeV=np.array(
-        [record["incident_energy_MeV"] for record in curve_records]
-    ),
-    excitation_energy_MeV=np.array(
-        [record["excitation_energy_MeV"] for record in curve_records]
-    ),
-    curve_id=np.array([record["curve_id"] for record in curve_records], dtype=np.int64),
-    file_id=np.array([record["file_id"] for record in curve_records], dtype=np.int64),
-    source_file=np.array([record["source_file"] for record in curve_records]),
-    offsets=offsets,
-    fragment_A=np.concatenate([record["fragment_A"] for record in curve_records]),
-    yields=np.concatenate([record["yields"] for record in curve_records]),
-    yield_uncertainties=np.concatenate(
-        [record["yield_uncertainties"] for record in curve_records]
-    ),
-)
-print(f"Saved {len(curve_records)} curves to yield_curves.npz")
 
-path = os.path.join(folder, "nfpy_092-U-235_9228.dat")
-ZA, blocks = read_nfpy(path)
+def build_curves(folder, mass_excess):
+    """Read every file in the folder. Returns one dictionary per yield curve."""
+    curves = []
+    for path in sorted(folder.glob("*.dat")):
+        if is_isomer(path):
+            print("Skipping isomer:", path.name)
+            continue
 
-plt.figure(figsize=(10, 6))
+        Z, A, tables = read_yields(path)
+        for energy_eV, table in tables:
+            masses, yields, errors = mass_yield(table)
+            curves.append({
+                "Z": Z,
+                "A": A,
+                "energy_eV": energy_eV,
+                "excitation": excitation_energy(Z, A, energy_eV, mass_excess),
+                "masses": masses,
+                "yields": yields,
+                "errors": errors,
+                "file": path.name,
+            })
+    return curves
 
-for E_eV, arr in blocks:
-    A, Y, sigmaY = mass_yield(arr)
-    Ypct = 100 * Y / Y.sum()
-    plt.plot(A, Ypct, alpha=0.7, label=f"{E_eV/1e6:.3f} MeV")
 
-plt.xlabel("Fragment mass number A")
-plt.ylabel("Yield (%)")
-plt.title("U-235 mass-yield distribution")
-plt.grid(True, alpha=0.3)
-plt.legend()
-plt.show()
+def save_curves(curves, path):
+    """Join the curves end to end and save them in one .npz file."""
+    lengths = [len(curve["masses"]) for curve in curves]
+    offsets = np.concatenate([[0], np.cumsum(lengths)])
+
+    np.savez_compressed(
+        path,
+        target_Z=np.array([curve["Z"] for curve in curves]),
+        target_A=np.array([curve["A"] for curve in curves]),
+        incident_energy_eV=np.array([curve["energy_eV"] for curve in curves]),
+        excitation_energy_MeV=np.array([curve["excitation"] for curve in curves]),
+        source_file=np.array([curve["file"] for curve in curves]),
+        offsets=offsets,
+        fragment_A=np.concatenate([curve["masses"] for curve in curves]),
+        yields=np.concatenate([curve["yields"] for curve in curves]),
+        yield_uncertainties=np.concatenate([curve["errors"] for curve in curves]),
+    )
+
+
+if __name__ == "__main__":
+    here = Path(__file__).resolve().parent
+    mass_excess = load_mass_excess(here / "mass_1.mas20.txt")
+    curves = build_curves(here / "neutron induced", mass_excess)
+    save_curves(curves, here / "yield_curves.npz")
+
+    totals = [curve["yields"].sum() for curve in curves]
+    nuclides = {(curve["Z"], curve["A"]) for curve in curves}
+    print("Curves:", len(curves))
+    print("Nuclides:", len(nuclides))
+    print("Data points:", sum(len(curve["masses"]) for curve in curves))
+    print(f"Total yields: {min(totals):.4f} to {max(totals):.4f}")
