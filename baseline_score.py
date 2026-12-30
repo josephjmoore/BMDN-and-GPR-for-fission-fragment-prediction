@@ -29,13 +29,11 @@ def rmse(predicted, true):
 
 
 def copy_nearest(X_train, P_train, X_test):
-    """Predict each test curve by copying the most similar training curve."""
+    """Predict each test curve by copying the nearest training curve."""
+    x_std = X_train.std(axis=0)
     predictions = []
-    for Z, A, energy in X_test:
-        dZ = np.abs(X_train[:, 0] - Z)
-        dA = np.abs(X_train[:, 1] - A)
-        dE = np.abs(X_train[:, 2] - energy)
-        distance = dZ + dA + 0.1 * dE + 10 * (dE > 5)
+    for x in X_test:
+        distance = (((X_train - x) / x_std) ** 2).sum(axis=1)
         predictions.append(P_train[np.argmin(distance)])
     return np.array(predictions)
 
