@@ -109,9 +109,16 @@ if __name__ == "__main__":
     print(f"Coverage of the 95% band: {coverage(P, mean, spread):.2f} before, {coverage(P, mean, sd):.2f} after")
     k = find_k(P, mean, spread)
     print(f"k for new predictions: {k:.4f}")
+        # score and coverage for each nuclide
+    print("\nnuclide   copy   BMDN   before   after")
+    for label, copy, score in zip(np.unique(nuclide), copy_scores, scores):
+        rows = nuclide == label
+        before = coverage(P[rows], mean[rows], spread[rows])
+        after = coverage(P[rows], mean[rows], sd[rows])
+        print(f"{label:7d}   {copy:.2f}   {score:.2f}     {before:.2f}    {after:.2f}")
 
     i = np.flatnonzero(nuclide == 92235)[0]
-    plot_curve(mean[i], sd[i], "U-235, thermal (held out)", "u235_thermal.png", true=P[i])
+    plot_curve(mean[i], sd[i], "U-235, thermal (left out)", "u235_thermal.png", true=P[i])
 
     Z, A, neutron_MeV = 92, 235, 5.0
     energy = excitation_energy(Z, A, neutron_MeV * 1e6, load_mass_excess(HERE / "mass_1.mas20.txt"))
